@@ -78,7 +78,8 @@ from impacket.dcerpc.v5.dcom.oaut import IID_IDispatch, IDispatch, DISPPARAMS, D
 from impacket.dcerpc.v5.dcomrt import DCOMConnection, OBJREF, FLAGS_OBJREF_CUSTOM, OBJREF_CUSTOM, OBJREF_HANDLER, \
     OBJREF_EXTENDED, OBJREF_STANDARD, FLAGS_OBJREF_HANDLER, FLAGS_OBJREF_STANDARD, FLAGS_OBJREF_EXTENDED, \
     IRemUnknown2, INTERFACE
-from impacket.ese import ESENT_DB, getUnixTime
+from impacket.ese import ESENT_DB
+from impacket import wintime
 from impacket.dpapi import DPAPI_SYSTEM
 from impacket.smb3structs import FILE_READ_DATA, FILE_SHARE_READ
 from impacket.nt_errors import STATUS_MORE_ENTRIES
@@ -987,10 +988,20 @@ class RemoteOperations:
         # First of all stop the service if it was originally stopped
         if self.__shouldStop is True:
             LOG.info('Stopping service %s' % self.__serviceName)
-            scmr.hRControlService(self.__scmr, self.__serviceHandle, scmr.SERVICE_CONTROL_STOP)
+            try:
+                scmr.hRControlService(self.__scmr, self.__serviceHandle, scmr.SERVICE_CONTROL_STOP)
+            except DCERPCException as e:
+                # Not running (e.g. starting it failed in enableRegistry()): nothing to stop, go on with the restore
+                # Running dependents (e.g. Dfs on a DC, after an idle stop): it cannot be stopped, go on with the restore
+                if e.get_error_code() == system_errors.ERROR_DEPENDENT_SERVICES_RUNNING:
+                    LOG.info('Service %s cannot be stopped, other running services depend on it' % self.__serviceName)
+                elif e.get_error_code() != system_errors.ERROR_SERVICE_NOT_ACTIVE:
+                    raise
+            self.__shouldStop = False
         if self.__disabled is True:
             LOG.info('Restoring the disabled state for service %s' % self.__serviceName)
             scmr.hRChangeServiceConfigW(self.__scmr, self.__serviceHandle, dwStartType = 0x4)
+            self.__disabled = False
         if self.__serviceDeleted is False and self.__tmpServiceName is not None:
             # Check again the service we created does not exist, starting a new connection
             # Why?.. Hitting CTRL+C might break the whole existing DCE connection
@@ -1010,6 +1021,7 @@ class RemoteOperations:
                 resp = scmr.hROpenServiceW(self.__scmr, self.__scManagerHandle, self.__tmpServiceName)
                 service = resp['lpServiceHandle']
                 scmr.hRDeleteService(self.__scmr, service)
+                self.__serviceDeleted = True
                 scmr.hRControlService(self.__scmr, service, scmr.SERVICE_CONTROL_STOP)
                 scmr.hRCloseServiceHandle(self.__scmr, service)
                 scmr.hRCloseServiceHandle(self.__scmr, self.__serviceHandle)
@@ -1020,18 +1032,25 @@ class RemoteOperations:
                 # If service does not exist it'll trigger an exception
                 # So. we just wanna be sure we delete it, no need to
                 # show this exception message
-                pass
+                if str(e).find('ERROR_SERVICE_DOES_NOT_EXIST') >= 0:
+                    # Nothing left to delete, so a later call must not open a new connection for it
+                    self.__serviceDeleted = True
 
     def finish(self):
+        # Safe to call more than once: each step is marked as done once it succeeds, so a later call only retries what failed
         self.__restore()
         if self.__rrp is not None:
             self.__rrp.disconnect()
+            self.__rrp = None
         if self.__drsr is not None:
             self.__drsr.disconnect()
+            self.__drsr = None
         if self.__samr is not None:
             self.__samr.disconnect()
+            self.__samr = None
         if self.__lsa is not None:
             self.__lsa.disconnect()
+            self.__lsa = None
         if self.__scmr is not None:
             try:
                 self.__scmr.disconnect()
@@ -1040,6 +1059,20 @@ class RemoteOperations:
                     pass
                 else:
                     raise
+            self.__scmr = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # Restore the remote state (RemoteRegistry service, RPC handles) when leaving the with block, even after an error
+        try:
+            self.finish()
+        except Exception as e:
+            # A cleanup failure must not hide the exception raised inside the with block
+            if exc_type is None:
+                raise
+            LOG.error('Error while restoring the remote state: %s' % str(e))
 
     def getBootKey(self):
         bootKey = b''
@@ -1486,10 +1519,10 @@ class CryptoCommon:
 
 
 class OfflineRegistry:
-    def __init__(self, hiveFile = None, isRemote = False):
+    def __init__(self, hiveFile=None, isRemote=False, mode='r+b'):
         self.__hiveFile = hiveFile
         if self.__hiveFile is not None:
-            self.__registryHive = winregistry.get_registry_parser(self.__hiveFile, isRemote)
+            self.__registryHive = winregistry.get_registry_parser(self.__hiveFile, isRemote, mode=mode)
 
     def enumKey(self, searchKey):
         parentKey = self.__registryHive.findKey(searchKey)
@@ -1541,8 +1574,9 @@ class OfflineRegistry:
             self.__registryHive.close()
 
 class SAMHashes(OfflineRegistry):
-    def __init__(self, samFile, bootKey, isRemote=False, history=False, printUserStatus=False, perSecretCallback=lambda secret: _print_helper(secret), pwdLastSet=False):
-        OfflineRegistry.__init__(self, samFile, isRemote)
+    def __init__(self, samFile, bootKey, isRemote=False, history=False, printUserStatus=False,
+                 perSecretCallback=lambda secret: _print_helper(secret), pwdLastSet=False, mode='r+b'):
+        OfflineRegistry.__init__(self, samFile, isRemote, mode=mode)
         self.__samFile = samFile
         self.__hashedBootKey = b''
         self.__bootKey = bootKey
@@ -2107,8 +2141,8 @@ class LSASecrets(OfflineRegistry):
 
     def __init__(self, securityFile, bootKey, remoteOps=None, isRemote=False, history=False,
                  perSecretCallback=lambda secretType, secret: _print_helper(secret),
-                 systemHive=None):
-        OfflineRegistry.__init__(self, securityFile, isRemote)
+                 systemHive=None, mode='r+b'):
+        OfflineRegistry.__init__(self, securityFile, isRemote, mode=mode)
         self.__hashedBootKey = b''
         self.__bootKey = bootKey
         self.__LSAKey = b''
@@ -2220,7 +2254,7 @@ class LSASecrets(OfflineRegistry):
 
     def getServiceUser(self, svcName):
         LOG.debug(f'Retrieving {svcName}\'s user')
-        winreg = winregistry.get_registry_parser(self.__systemHive, False)
+        winreg = winregistry.get_registry_parser(self.__systemHive, mode='rb')
         user = '(Unknown User)'
         try:
             currentControlSet = winreg.getValue('\\Select\\Current')[1]
@@ -2287,7 +2321,7 @@ class LSASecrets(OfflineRegistry):
                 userName = plainText[:record['UserLength']].decode('utf-16le')
                 plainText = plainText[self.__pad(record['UserLength']) + self.__pad(record['DomainNameLength']):]
                 domainLong = plainText[:self.__pad(record['DnsDomainNameLength'])].decode('utf-16le')
-                timestamp = datetime.fromtimestamp(getUnixTime(record['LastWrite']), tz=timezone.utc)
+                timestamp = wintime.filetime_to_datetime(record['LastWrite'])
 
                 if self.__vistaStyle is True:
                     answer = "%s/%s:$DCC2$%s#%s#%s: (%s)" % (domainLong, userName, iterationCount, userName, hexlify(encHash).decode('utf-8'), timestamp)
@@ -2708,7 +2742,7 @@ def _getDomainFQDNFromSecurityHive(securityHiveFile):
         return raw[8:8 + length].decode('utf-16-le').rstrip('\x00')
 
     try:
-        registry = OfflineRegistry(securityHiveFile)
+        registry = OfflineRegistry(securityHiveFile, mode='rb')
         dnDdnValue = registry.getValue('\\Policy\\PolDnDDN\\default')
         if dnDdnValue is None:
             return None
@@ -4042,7 +4076,7 @@ class LocalOperations:
         # Local Version whenever we are given the files directly
         bootKey = b''
         tmpKey = b''
-        winreg = winregistry.get_registry_parser(self.__systemHive, False)
+        winreg = winregistry.get_registry_parser(self.__systemHive, mode='rb')
         # We gotta find out the Current Control Set
         currentControlSet = self.__getCurrentControlSet(winreg)
         for key in ['JD', 'Skew1', 'GBG', 'Data']:
@@ -4065,7 +4099,7 @@ class LocalOperations:
 
     def checkNoLMHashPolicy(self):
         LOG.debug('Checking NoLMHash Policy')
-        winreg = winregistry.get_registry_parser(self.__systemHive, False)
+        winreg = winregistry.get_registry_parser(self.__systemHive, mode='rb')
         # We gotta find out the Current Control Set
         currentControlSet = self.__getCurrentControlSet(winreg)
 
